@@ -1152,7 +1152,7 @@ static double st_phase(int up)
     g_stFirst = 0;
     g_stDeadline = GetTickCount64() + 8000;
     for (int i = 0; i < 4; i++)
-        if ((th[n] = CreateThread(NULL, 64 * 1024, st_worker, up ? (void *)1 : NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL))) n++;
+        if ((th[n] = CreateThread(NULL, 0, st_worker, up ? (void *)1 : NULL, 0, NULL))) n++;
     if (n) WaitForMultipleObjects(n, th, TRUE, 15000);
     for (int i = 0; i < n; i++) CloseHandle(th[i]);
     ULONG64 end = GetTickCount64(), first = (ULONG64)g_stFirst;
@@ -1207,7 +1207,7 @@ static void check_updates(void)
 {
     if (!g_checkUpdates || g_updRunning) return;
     g_updRunning = 1;
-    HANDLE t = CreateThread(NULL, 64 * 1024, upd_main, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    HANDLE t = CreateThread(NULL, 0, upd_main, NULL, 0, NULL);
     if (t) CloseHandle(t);
     else g_updRunning = 0;
 }
@@ -1250,7 +1250,7 @@ static void speed_test(void)
     g_stRunning = 1;
     g_stFailed = 0;
     refresh(0);
-    HANDLE t = CreateThread(NULL, 64 * 1024, st_main, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    HANDLE t = CreateThread(NULL, 0, st_main, NULL, 0, NULL);
     if (t) CloseHandle(t);
     else g_stRunning = 0;
 }
@@ -2888,7 +2888,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE prev, LPSTR cmd, int show)
     SetTimer(g_wnd, 3, 30000, NULL);
     SetTimer(g_wnd, 4, 90000, NULL);
     SetTimer(g_wnd, 2, 24u * 60 * 60 * 1000, NULL);
-    HANDLE th = CreateThread(NULL, 64 * 1024, sampler, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    HANDLE th = CreateThread(NULL, 0, sampler, NULL, 0, NULL);
     refresh(1);
 
     MSG m;
