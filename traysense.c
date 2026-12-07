@@ -4,6 +4,7 @@
 #define UNICODE
 #define _UNICODE
 #include <windows.h>
+#include <setupapi.h>
 #include <shellapi.h>
 #include <pdh.h>
 #include <pdhmsg.h>
@@ -168,14 +169,14 @@ static int app_dir(wchar_t *out)
 #define WM_TRAY  (WM_APP + 1)
 
 enum { M_CPU, M_CPUT, M_RAM, M_GPU, M_GPUT, M_VRAM, M_DISKT, M_CPUW, M_GPUW, M_DISKA, M_GPUCLK, M_MEMCLK,
-       M_FAN, M_BAT, M_BATW, M_N };
+       M_FAN, M_BAT, M_BATW, M_WBAT, M_N };
 #define M_TRAYN (M_DISKT + 1)
 #define M_DEFAULT (((1u << M_TRAYN) - 1) & ~(1u << M_VRAM))
 static const wchar_t *NAMES[M_N] = { L"CPU usage", L"CPU temperature", L"RAM usage",
                                      L"GPU usage", L"GPU temperature", L"VRAM usage", L"SSD temperature",
                                      L"CPU power", L"GPU power", L"Storage utilization",
                                      L"GPU clock", L"VRAM clock", L"GPU fan speed",
-                                     L"Battery", L"Battery charge / drain" };
+                                     L"Battery", L"Battery charge / drain", L"Wireless device battery" };
 
 static const COLORREF COL_D[M_N] = { RGB(80,190,255), 0, RGB(185,145,255), RGB(118,215,90), 0, RGB(118,215,90), 0 };
 static const COLORREF COL_L[M_N] = { RGB(0,100,180),  0, RGB(110,60,200),  RGB(35,135,30),  0, RGB(35,135,30), 0 };
@@ -983,9 +984,254 @@ static int read_util(void)
     return 1;
 }
 
+/* ------------------------------------------------------------------------------------------------
+ * Wireless device battery (mouse / keyboard / headset / controller), merged from WirelessBattery
+ *   - 2.4 GHz dongles speaking the ATK / VXE / Pulsar protocol (VID 3554, 373B): report ID 0x08,
+ *     17-byte packets, byte 16 = 0x55 - sum(bytes 0..15). Cmd 0x03 = status (byte 6 != 0: mouse
+ *     awake), cmd 0x04 = power (byte 6 = %, byte 7 = charging).
+ *   - Bluetooth devices Windows already reads (DEVPKEY_Bluetooth_Battery).
+ *   - Xbox controllers / headsets via XInput.
+ * Polled from the sampler thread every 30 s (10 s until a sleeping mouse has reported once).
+ * A sleeping mouse keeps its last known level, drawn dimmed.
+ * ---------------------------------------------------------------------------------------------- */
+typedef struct { ULONG Size; USHORT VendorID, ProductID, VersionNumber; } HID_ATTR;
+typedef struct { USHORT Usage, UsagePage, InLen, OutLen, FeatLen, Reserved[17], Counts[10]; } HID_CAPS;
+typedef void    (WINAPI *T_HidGuid)(GUID *);
+typedef BOOLEAN (WINAPI *T_HidAttr)(HANDLE, HID_ATTR *);
+typedef BOOLEAN (WINAPI *T_HidPre)(HANDLE, void **);
+typedef BOOLEAN (WINAPI *T_HidFree)(void *);
+typedef LONG    (WINAPI *T_HidCaps)(void *, HID_CAPS *);
+typedef BOOLEAN (WINAPI *T_HidBuf)(HANDLE, void *, ULONG);
+typedef BOOLEAN (WINAPI *T_HidFlush)(HANDLE);
+typedef DWORD   (WINAPI *T_XBatt)(DWORD, BYTE, BYTE *);
+static T_HidGuid  pHidGuid;
+static T_HidAttr  pHidAttr;
+static T_HidPre   pHidPre;
+static T_HidFree  pHidFree;
+static T_HidCaps  pHidCaps;
+static T_HidBuf   pHidSetOut, pHidProduct;
+static T_HidFlush pHidFlush;
+static T_XBatt    pXBatt;
+
+#define MAX_WBDEV 4
+typedef struct { wchar_t key[24], name[48]; int level, charging, live; } WBDEV;
+static WBDEV            g_wb[MAX_WBDEV];
+static int              g_nwb;
+static CRITICAL_SECTION g_wbCs;
+static wchar_t          g_wbName[64] = L"Wireless battery";
+static volatile LONG    g_wbDirty = 1;
+
+static const DEVPROPKEY PK_BATTERY  = { {0x104EA319, 0x6EE2, 0x4701, {0xBD,0x47,0x8D,0xDB,0xF4,0x25,0xBB,0xE5}}, 2 };
+static const DEVPROPKEY PK_FRIENDLY = { {0xA45C254E, 0xDF1C, 0x4EFD, {0x80,0x20,0x67,0xD1,0x46,0xA8,0x50,0xE0}}, 14 };
+static const DEVPROPKEY PK_DESC     = { {0xA45C254E, 0xDF1C, 0x4EFD, {0x80,0x20,0x67,0xD1,0x46,0xA8,0x50,0xE0}}, 2 };
+
+static int load_hid(void)
+{
+    static int done, ok;
+    if (done) return ok;
+    done = 1;
+    HMODULE h = sysdll(L"hid.dll"), x = sysdll(L"xinput1_4.dll");
+    if (x) pXBatt = (T_XBatt)(void *)GetProcAddress(x, "XInputGetBatteryInformation");
+    if (!h) return 0;
+    pHidGuid    = (T_HidGuid)(void *)GetProcAddress(h, "HidD_GetHidGuid");
+    pHidAttr    = (T_HidAttr)(void *)GetProcAddress(h, "HidD_GetAttributes");
+    pHidPre     = (T_HidPre)(void *)GetProcAddress(h, "HidD_GetPreparsedData");
+    pHidFree    = (T_HidFree)(void *)GetProcAddress(h, "HidD_FreePreparsedData");
+    pHidCaps    = (T_HidCaps)(void *)GetProcAddress(h, "HidP_GetCaps");
+    pHidSetOut  = (T_HidBuf)(void *)GetProcAddress(h, "HidD_SetOutputReport");
+    pHidProduct = (T_HidBuf)(void *)GetProcAddress(h, "HidD_GetProductString");
+    pHidFlush   = (T_HidFlush)(void *)GetProcAddress(h, "HidD_FlushQueue");
+    ok = pHidGuid && pHidAttr && pHidPre && pHidFree && pHidCaps && pHidSetOut && pHidProduct && pHidFlush;
+    return ok;
+}
+
+static BYTE pulsar_sum(const BYTE *p)
+{
+    BYTE s = 0;
+    for (int i = 0; i < 16; i++) s += p[i];
+    return (BYTE)(0x55 - s);
+}
+
+static int hid_read(HANDLE h, HANDLE ev, BYTE *buf, DWORD len, DWORD ms)
+{
+    OVERLAPPED ov; ZeroMemory(&ov, sizeof ov);
+    ov.hEvent = ev;
+    ResetEvent(ev);
+    DWORD n = 0;
+    if (!ReadFile(h, buf, len, &n, &ov)) {
+        if (GetLastError() != ERROR_IO_PENDING) return -1;
+        if (WaitForSingleObject(ev, ms) != WAIT_OBJECT_0) {
+            CancelIo(h);
+            GetOverlappedResult(h, &ov, &n, TRUE);
+            return 0;
+        }
+        if (!GetOverlappedResult(h, &ov, &n, FALSE)) return -1;
+    }
+    return (int)n;
+}
+
+/* Sends one command and waits for the matching reply. Returns 1 and fills r[0..16] on success. */
+static int pulsar_cmd(HANDLE h, HANDLE ev, int inLen, BYTE cmd, DWORD ms, BYTE *r)
+{
+    BYTE pkt[17], buf[80];
+    if (inLen < 17 || inLen > (int)sizeof buf) return 0;
+    ZeroMemory(pkt, sizeof pkt);
+    pkt[0] = 0x08; pkt[1] = cmd; pkt[16] = pulsar_sum(pkt);
+    pHidFlush(h);
+    if (!pHidSetOut(h, pkt, sizeof pkt)) return 0;
+    ULONG64 end = GetTickCount64() + ms;
+    for (;;) {
+        ULONG64 now = GetTickCount64();
+        if (now >= end) return 0;
+        int n = hid_read(h, ev, buf, (DWORD)inLen, (DWORD)(end - now));
+        if (n <= 0) return 0;
+        if (n >= 17 && buf[0] == 0x08 && buf[1] == cmd && buf[16] == pulsar_sum(buf)) {
+            CopyMemory(r, buf, 17);
+            return 1;
+        }
+    }
+}
+
+static int wb_add(WBDEV *out, int n, const wchar_t *key, const wchar_t *name, int level, int charging, int live)
+{
+    if (n >= MAX_WBDEV) return n;
+    for (int i = 0; i < n; i++) if (!lstrcmpW(out[i].key, key)) return n;
+    lstrcpynW(out[n].key, key, 24);
+    lstrcpynW(out[n].name, name, 48);
+    out[n].level = level; out[n].charging = charging; out[n].live = live;
+    return n + 1;
+}
+
+static int scan_dongles(WBDEV *out, int n)
+{
+    if (!load_hid()) return n;
+    GUID g; pHidGuid(&g);
+    HDEVINFO set = SetupDiGetClassDevsW(&g, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (set == INVALID_HANDLE_VALUE) return n;
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    union { SP_DEVICE_INTERFACE_DETAIL_DATA_W d; BYTE raw[1024]; } det;
+    for (DWORD i = 0; ev; i++) {
+        SP_DEVICE_INTERFACE_DATA di = { sizeof di };
+        if (!SetupDiEnumDeviceInterfaces(set, NULL, &g, i, &di)) break;
+        det.d.cbSize = sizeof det.d;
+        if (!SetupDiGetDeviceInterfaceDetailW(set, &di, &det.d, sizeof det, NULL, NULL)) continue;
+        const wchar_t *path = det.d.DevicePath;
+        wchar_t low[16];
+        int vendor = 0;
+        for (const wchar_t *p = path; *p && !vendor; p++) {
+            lstrcpynW(low, p, 9);
+            CharLowerW(low);
+            vendor = !lstrcmpW(low, L"vid_3554") || !lstrcmpW(low, L"vid_373b");
+        }
+        if (!vendor) continue;
+        HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                               OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        HID_ATTR a = { sizeof a };
+        HID_CAPS caps; ZeroMemory(&caps, sizeof caps);
+        void *pre = NULL;
+        if (pHidAttr(h, &a) && pHidPre(h, &pre)) {
+            pHidCaps(pre, &caps);
+            pHidFree(pre);
+        }
+        if (caps.OutLen == 17 && caps.InLen >= 17) {
+            wchar_t key[24], name[64] = L"";
+            _snwprintf(key, 24, L"2g:%04X:%04X", a.VendorID, a.ProductID); key[23] = 0;
+            if (!pHidProduct(h, name, sizeof name - sizeof(wchar_t)) || !name[0]) lstrcpyW(name, L"Wireless mouse");
+            name[63] = 0;
+            int nl = lstrlenW(name);
+            if (nl > 7 && !lstrcmpiW(name + nl - 7, L" Dongle")) name[nl - 7] = 0;
+            BYTE st[17], pw[17];
+            int haveSt = pulsar_cmd(h, ev, caps.InLen, 0x03, 300, st);
+            /* status byte 6 == 0: dongle is there but the mouse is off / asleep, don't ask for power */
+            int havePw = !(haveSt && st[6] == 0) && pulsar_cmd(h, ev, caps.InLen, 0x04, 500, pw) && pw[6] <= 100;
+            if (havePw) n = wb_add(out, n, key, name, pw[6], pw[7] != 0 && pw[6] < 100, 1);
+            else if (haveSt) n = wb_add(out, n, key, name, -1, 0, 0);
+        }
+        CloseHandle(h);
+    }
+    if (ev) CloseHandle(ev);
+    SetupDiDestroyDeviceInfoList(set);
+    return n;
+}
+
+static int scan_bluetooth(WBDEV *out, int n)
+{
+    HDEVINFO set = SetupDiGetClassDevsW(NULL, NULL, NULL, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+    if (set == INVALID_HANDLE_VALUE) return n;
+    for (DWORD i = 0; n < MAX_WBDEV; i++) {
+        SP_DEVINFO_DATA d = { sizeof d };
+        if (!SetupDiEnumDeviceInfo(set, i, &d)) break;
+        DEVPROPTYPE t; BYTE lv = 0;
+        if (!SetupDiGetDevicePropertyW(set, &d, &PK_BATTERY, &t, &lv, 1, NULL, 0) || t != DEVPROP_TYPE_BYTE || lv > 100)
+            continue;
+        wchar_t name[64] = L"", key[24];
+        if (!SetupDiGetDevicePropertyW(set, &d, &PK_FRIENDLY, &t, (BYTE *)name, sizeof name - sizeof(wchar_t), NULL, 0) ||
+            t != DEVPROP_TYPE_STRING)
+            if (!SetupDiGetDevicePropertyW(set, &d, &PK_DESC, &t, (BYTE *)name, sizeof name - sizeof(wchar_t), NULL, 0) ||
+                t != DEVPROP_TYPE_STRING)
+                lstrcpyW(name, L"Bluetooth device");
+        name[63] = 0;
+        _snwprintf(key, 24, L"bt:%.20s", name); key[23] = 0;
+        n = wb_add(out, n, key, name, lv, 0, 1);
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return n;
+}
+
+static int scan_xinput(WBDEV *out, int n)
+{
+    static const int approx[4] = { 5, 30, 65, 100 };
+    load_hid();
+    if (!pXBatt) return n;
+    for (DWORD u = 0; u < 4; u++)
+        for (BYTE dev = 0; dev < 2; dev++) {
+            BYTE b[2] = { 0, 0 };
+            if (pXBatt(u, dev, b) != ERROR_SUCCESS || b[0] == 0 || b[0] == 1) continue; /* disconnected / wired */
+            wchar_t key[24], name[48];
+            _snwprintf(key, 24, L"xi:%u:%u", (unsigned)u, (unsigned)dev); key[23] = 0;
+            _snwprintf(name, 48, dev ? L"Xbox headset %u" : L"Xbox controller %u", (unsigned)u + 1); name[47] = 0;
+            n = wb_add(out, n, key, name, approx[b[1] > 3 ? 3 : b[1]], 0, 1);
+        }
+    return n;
+}
+
+static void read_wireless(void)
+{
+    WBDEV nb[MAX_WBDEV];
+    int n = 0;
+    ZeroMemory(nb, sizeof nb);
+    n = scan_dongles(nb, n);
+    n = scan_bluetooth(nb, n);
+    n = scan_xinput(nb, n);
+    EnterCriticalSection(&g_wbCs);
+    for (int i = 0; i < n; i++)            /* a sleeping mouse keeps its last known level */
+        if (nb[i].level < 0)
+            for (int k = 0; k < g_nwb; k++)
+                if (!lstrcmpW(g_wb[k].key, nb[i].key)) { nb[i].level = g_wb[k].level; nb[i].charging = g_wb[k].charging; }
+    CopyMemory(g_wb, nb, sizeof nb);
+    g_nwb = n;
+    g_ok[M_WBAT] = 0;
+    for (int i = 0; i < n; i++)
+        if (nb[i].level >= 0) {
+            g_val[M_WBAT] = nb[i].level;
+            g_ok[M_WBAT] = 1;
+            _snwprintf(g_wbName, 64, L"%s battery", nb[i].name); g_wbName[63] = 0;
+            break;
+        }
+    LeaveCriticalSection(&g_wbCs);
+}
+
 static void sample(void)
 {
     int util = 0;
+    if (g_mask & (1u << M_WBAT)) {
+        static ULONG64 last;
+        ULONG64 now = GetTickCount64();
+        int unknown = 0;                     /* poll faster until a sleeping mouse has reported once */
+        for (int i = 0; i < g_nwb; i++) if (g_wb[i].level < 0) unknown = 1;
+        if (InterlockedExchange(&g_wbDirty, 0) || now - last >= (unknown ? 10000u : 30000u)) { read_wireless(); last = now; }
+    }
     if (g_mask & (1u << M_RAM)) read_ram();
     if (g_mask & ((1u << M_BAT) | (1u << M_BATW))) read_battery();
     if (g_mask & (1u << M_FAN)) read_gpu_fan();
@@ -1237,6 +1483,7 @@ enum { MODE_BAR, MODE_TRAY };
 static DWORD          g_mode = MODE_BAR;
 static LONG           g_offset;
 static volatile int   g_paused;
+static volatile LONG  g_crashTest;           /* /crashtest: crash on purpose to test auto-restart */
 static volatile LONG  g_rebuild = 1, g_quit, g_scanDirty = 1;
 static HANDLE         g_wake;
 #define WM_SAMPLED (WM_APP + 2)
@@ -1423,7 +1670,7 @@ static void tray_refresh(int force)
 #define MAX_BARS 8
 typedef struct {
     HWND wnd, tb;
-    int child, primary, W, H, compact, wideW, fontDpi, icoOK[4];
+    int child, primary, W, H, compact, wideW, fontDpi, icoOK[7];
     RECT lastPos, grc[8];
     int ngrp, gid[8], vert;
     wchar_t sig[320];
@@ -1441,7 +1688,7 @@ static int   g_dpi = 96;
 static DWORD g_where = SHOW_MAIN, g_pos = POS_TRAY, g_rows = ROWS_AUTO;
 
 typedef struct { int glyph, sh, x, y, w, h, al, f; wchar_t t[16]; COLORREF c; } SEG;
-enum { G_CPU, G_RAM, G_GPU, G_DISK, G_NET, G_BAT };
+enum { G_CPU, G_RAM, G_GPU, G_DISK, G_NET, G_BAT, G_WBAT, G_N };
 #define DRAWN(sh) ((sh) == G_GPU || (sh) == G_NET || (sh) == G_BAT)
 
 static int SC(int v) { return MulDiv(v, g_dpi, 96); }
@@ -1858,7 +2105,7 @@ static void draw_gpu(HDC dc, int x0, int y0, int sz)
 #undef GY
 }
 
-static const wchar_t ICO_CH[4] = { 0xEEA1, 0xEEA0, 0, 0xEDA2 };
+static const wchar_t ICO_CH[G_N] = { 0xEEA1, 0xEEA0, 0, 0xEDA2, 0, 0, 0xE962 /* Mouse */ };
 static const MAT2 MAT_ID = { {0,1}, {0,0}, {0,0}, {0,1} };
 
 static HFONT mkfont(HDC dc, const wchar_t *face, int px, int weight)
@@ -1887,7 +2134,7 @@ static void bar_fonts(HDC dc)
     if (!bar->small) bar->small = CreateFontW(-sp, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Tahoma");
     bar->ico = mkfont(dc, L"Segoe Fluent Icons", ip, FW_NORMAL);
     if (!bar->ico) bar->ico = mkfont(dc, L"Segoe MDL2 Assets", ip, FW_NORMAL);
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < G_N; k++) {
         WORD gi = 0xFFFF;
         bar->icoOK[k] = 0;
         if (!bar->ico || !ICO_CH[k]) continue;
@@ -2026,7 +2273,7 @@ static void bar_draw(int force)
     get_dpi();
     COLORREF fg = g_light ? RGB(0, 0, 0) : RGB(255, 255, 255);
 
-    SEG sg[32]; int n = 0;
+    SEG sg[40]; int n = 0;
     ZeroMemory(sg, sizeof sg);
     int cpuT = (g_mask & (1u << M_CPUT)) && g_ok[M_CPUT], cpuW = (g_mask & (1u << M_CPUW)) && g_ok[M_CPUW];
     if ((g_mask & (1u << M_CPU)) || cpuT || cpuW) {
@@ -2089,6 +2336,23 @@ static void bar_draw(int force)
             if (!g_batCharging && g_val[M_BAT] <= 15) sg[n - 1].c = g_light ? RGB(200, 25, 25) : RGB(255, 75, 65);
         }
         if (batW) seg_batw(&sg[n++], fg);
+    }
+    if (g_mask & (1u << M_WBAT)) {           /* wireless mouse / keyboard / headset batteries */
+        EnterCriticalSection(&g_wbCs);
+        if (g_nwb) { sg[n].glyph = 1; sg[n].sh = G_WBAT; n++; }
+        for (int i = 0; i < g_nwb && n < 38; i++) {
+            SEG *s = &sg[n++];
+            int lv = g_wb[i].level;
+            s->glyph = 0; s->al = 255; s->c = fg;
+            if (lv < 0) lstrcpyW(s->t, L"--");
+            else _snwprintf(s->t, 16, g_wb[i].charging ? L"%d%%+" : L"%d%%", lv);
+            s->t[15] = 0;
+            if (lv < 0 || !g_wb[i].live) { s->c = RGB(140, 140, 140); s->al = 200; }
+            else if (g_wb[i].charging) s->c = g_light ? RGB(35, 135, 30) : RGB(118, 215, 90);
+            else if (lv <= 10) s->c = g_light ? RGB(200, 25, 25) : RGB(255, 75, 65);
+            else if (lv <= 20) s->c = g_light ? RGB(190, 100, 0) : RGB(255, 165, 60);
+        }
+        LeaveCriticalSection(&g_wbCs);
     }
 
     wchar_t sig[320]; int p = _snwprintf(sig, 320, L"%d|%d|%d|%d|%d|%d|%d|", vert ? VW : H, vert, g_dpi, g_light, n, bar->compact,
@@ -2253,6 +2517,8 @@ static int group_series(int gid, SERIES *o)
     } else if (gid == G_BAT) {
         ADD(M_BAT, K_PCT, L"Battery", RGB(118, 215, 90));
         ADD(M_BATW, K_WATT, g_batCharging ? L"Charging" : L"Drain", pw);
+    } else if (gid == G_WBAT) {
+        ADD(M_WBAT, K_PCT, g_wbName, RGB(118, 215, 90));
     } else if (gid == G_DISK) {
         ADD(M_DISKA, K_PCT, L"Storage utilization", RGB(150, 170, 255));
         ADD(M_DISKT, K_TEMP, L"SSD temperature", hot);
@@ -2518,6 +2784,8 @@ static DWORD WINAPI sampler(void *unused)
         if (g_quit) break;
         if (InterlockedExchange(&g_rebuild, 0)) build_query();
         if (!g_paused) {
+            static int nTest;
+            if (g_crashTest && ++nTest == 3) *(volatile int *)(ULONG_PTR)(g_crashTest - 1) = 0; /* /crashtest */
             sample();
             ULONG64 now = GetTickCount64();
             if (com && g_mode == MODE_BAR && (InterlockedExchange(&g_scanDirty, 0) || now - lastScan >= 15000)) {
@@ -2569,6 +2837,13 @@ static void load(void)
         sz = sizeof v;
         if (!RegGetValueW(HKEY_CURRENT_USER, REGKEY, L"Mask2", RRF_RT_REG_DWORD, NULL, &v, &sz) && (v & ((1u << M_TRAYN) - 1)))
             g_mask = v & ((1u << M_TRAYN) - 1);
+    }
+    sz = sizeof v;                           /* wireless battery is on by default, once, for existing users too */
+    if (RegGetValueW(HKEY_CURRENT_USER, REGKEY, L"WBattInit", RRF_RT_REG_DWORD, NULL, &v, &sz)) {
+        g_mask |= 1u << M_WBAT;
+        v = 1;
+        RegSetKeyValueW(HKEY_CURRENT_USER, REGKEY, L"WBattInit", REG_DWORD, &v, sizeof v);
+        RegSetKeyValueW(HKEY_CURRENT_USER, REGKEY, L"Mask3", REG_DWORD, &g_mask, sizeof g_mask);
     }
     sz = sizeof v;
     if (!RegGetValueW(HKEY_CURRENT_USER, REGKEY, L"Interval", RRF_RT_REG_DWORD, NULL, &v, &sz) && v >= 500 && v <= 60000)
@@ -2917,6 +3192,23 @@ static void menu(void)
         wchar_t lbl[80];
         HMENU dst = m < M_TRAYN ? h : more;
         if (!dst) continue;
+        if (m == M_WBAT) {                   /* wireless batteries: main menu, one grayed line per device */
+            AppendMenuW(h, MF_STRING | ((g_mask >> m & 1) ? MF_CHECKED : 0), 100 + m, NAMES[m]);
+            if (g_mask >> m & 1) {
+                EnterCriticalSection(&g_wbCs);
+                if (!g_nwb) AppendMenuW(h, MF_STRING | MF_GRAYED, 0, L"      (no device found)");
+                for (int i = 0; i < g_nwb; i++) {
+                    wchar_t d[96];
+                    if (g_wb[i].level < 0) _snwprintf(d, 96, L"      %s: asleep", g_wb[i].name);
+                    else _snwprintf(d, 96, L"      %s: %d%%%s%s", g_wb[i].name, g_wb[i].level,
+                                    g_wb[i].charging ? L" (charging)" : L"", g_wb[i].live ? L"" : L" (asleep)");
+                    d[95] = 0;
+                    AppendMenuW(h, MF_STRING | MF_GRAYED, 0, d);
+                }
+                LeaveCriticalSection(&g_wbCs);
+            }
+            continue;
+        }
         lstrcpyW(lbl, NAMES[m]);
         const wchar_t *no = NULL;
         if (m == M_CPUT && g_pioState == PIO_OK) lstrcatW(lbl, L"  (CPU sensor)");
@@ -2989,6 +3281,7 @@ static void menu(void)
         if (!nm) return;
         g_mask = nm;
         if (nm >> (cmd - 100) & 1) probation(1u << (cmd - 100));
+        if (cmd - 100 == M_WBAT) InterlockedExchange(&g_wbDirty, 1);
         if (cmd - 100 == M_CPUW && (nm >> M_CPUW & 1) && g_pioState != PIO_OK) cpu_temp_setup(0);
         InterlockedExchange(&g_rebuild, 1);
         SetEvent(g_wake);
@@ -3162,9 +3455,48 @@ static LRESULT CALLBACK wndproc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(w, msg, wp, lp);
 }
 
+/* Unhandled crash (e.g. inside a GPU driver DLL while the driver is being updated): start a fresh copy and
+ * exit. At most 3 restarts per 10 minutes so a crash loop gives up. When TraySense runs elevated from the
+ * logon task, restart through the task so the new copy is elevated too (CPU sensor keeps working).
+ * crash_check() then switches off whatever reading was on probation when it crashed. */
+static volatile LONG g_crashing;
+static LONG WINAPI on_crash(EXCEPTION_POINTERS *ep)
+{
+    (void)ep;
+    if (InterlockedExchange(&g_crashing, 1)) return EXCEPTION_EXECUTE_HANDLER;
+    FILETIME ft; GetSystemTimeAsFileTime(&ft);
+    DWORD now = (DWORD)((((ULONGLONG)ft.dwHighDateTime << 32 | ft.dwLowDateTime) / 10000000ULL) & 0xFFFFFFFF);
+    DWORD first = reg_dword(L"CrashFirst"), count = reg_dword(L"CrashCount");
+    if (now - first > 600) { first = now; count = 0; }
+    count++;
+    reg_set(L"CrashFirst", first);
+    reg_set(L"CrashCount", count);
+    if (count <= 3) {
+        wchar_t exe[MAX_PATH], cmd[MAX_PATH * 2];
+        STARTUPINFOW si; PROCESS_INFORMATION pi;
+        ZeroMemory(&si, sizeof si); si.cb = sizeof si;
+        int viaTask = is_admin() && reg_dword(L"Task") && sys_path(exe, L"schtasks.exe");
+        if (viaTask) _snwprintf(cmd, MAX_PATH * 2, L"\"%s\" /Run /TN TraySense", exe);
+        else {
+            DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+            if (!n || n >= MAX_PATH) exe[0] = 0;
+            _snwprintf(cmd, MAX_PATH * 2, L"\"%s\" /restart", exe);
+        }
+        cmd[MAX_PATH * 2 - 1] = 0;
+        if (exe[0] && CreateProcessW(exe, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
+    TerminateProcess(GetCurrentProcess(), 0xC0DE);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 int WINAPI WinMain(HINSTANCE hi, HINSTANCE prev, LPSTR cmd, int show)
 {
     (void)prev; (void)cmd; (void)show;
+    SetUnhandledExceptionFilter(on_crash);
+    if (wcsstr(GetCommandLineW(), L"/crashtest")) g_crashTest = 1;
     {
         typedef BOOL (WINAPI *SDDD)(DWORD);
         SDDD f = (SDDD)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetDefaultDllDirectories");
@@ -3201,6 +3533,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE prev, LPSTR cmd, int show)
 
     InitializeCriticalSection(&g_pioCs);
     InitializeCriticalSection(&g_scanCs);
+    InitializeCriticalSection(&g_wbCs);
     load();
     crash_check();
     g_probation = PROBE_START;
