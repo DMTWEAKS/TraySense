@@ -8,7 +8,7 @@ Small system monitor that sits on the Windows taskbar next to the tray. Shows CP
 [cpu] 12% 54°   [ram] 61%   [gpu] 4% 44° VRAM 6%   [ssd] 38°
 ```
 
-It's one C file using plain Win32, so the exe is around 100 KB and it uses a 1-3 MB of RAM at max. It only redraws when a number changes and it stops polling when the screen is off.
+The main taskbar application uses Win32; optional AI usage and peripheral battery readings are provided by embedded .NET helpers. The self-contained executable is substantially larger than the original and extracts those helpers to a temporary folder while running. The taskbar redraws when a value changes and pauses polling when the screen is off.
 
 Works on Windows 10 and 11. There's also a Linux version for KDE, GNOME and XFCE, see [linux/](linux/).
 
@@ -42,6 +42,22 @@ Other stuff:
 
 Download the exe from [releases](https://github.com/DMTWEAKS/traysense/releases) and run it. Only get it from there, see SECURITY.md for how to check it's the real one. Right click for settings, left click opens Task Manager.
 
+## Consumo de Claude y ChatGPT
+
+La compilación personalizada con `build.bat msvc` incorpora `AiUsage.exe` y el auxiliar de baterías Bluetooth dentro del ejecutable. TraySense los extrae a una carpeta temporal y los inicia automáticamente cuando son necesarios; no hace falta copiarlos junto al programa. Si el auxiliar de IA no puede ejecutarse, los indicadores muestran `--`.
+
+Requisitos para cada usuario de Windows:
+
+- Windows de 64 bits (x64). No hace falta instalar .NET porque va incluido. El aviso de TraySense que menciona .NET 10 está desactualizado.
+- Para Claude, Claude Code: la versión de consola o la extensión de VS Code. La aplicación de escritorio de Claude no sirve.
+- Para ChatGPT, Codex: la versión de consola, la extensión de VS Code o la copia que la aplicación de escritorio deje en `%LOCALAPPDATA%\OpenAI\Codex\bin`. Si se instaló con npm, necesita Node.js.
+- Haber iniciado sesión en cada uno con el mismo usuario que ejecuta TraySense.
+- TraySense **sin** permisos de administrador. Como administrador, la lectura de consumo se desactiva por seguridad, también con el arranque automático como administrador.
+
+Si sigue sin funcionar, ejecuta `diagnostico-ia.cmd` desde la carpeta de TraySense, sin permisos de administrador. Genera `diagnostico-ia-<equipo>.txt`. El informe incluye el nombre de usuario y del equipo, rutas, el `PATH` y los porcentajes de consumo: revísalo antes de compartirlo.
+
+Para generar el ejecutable personalizado completo se necesita el SDK de .NET 10, Windows SDK y las herramientas de C++ de Visual Studio. Ejecuta `build.bat msvc` desde un símbolo del sistema con el entorno de compilación de Visual Studio configurado.
+
 ## Uninstall
 
 Untick "Start with Windows" (this also removes the copy in Program Files), exit, delete the exe. If you don't need PawnIO anymore, remove it from Settings > Apps.
@@ -63,3 +79,11 @@ The TraySense name and logo aren't covered by the license. If you fork it, give 
 Contributions are accepted under the same license. By sending a contribution you also allow DMTWEAKS to license it under other terms, so the project can keep offering separate licenses.
 
 The PawnIO modules in `pawnio/` are LGPL-2.1, see THIRD_PARTY.md.
+
+### Peripheral battery
+
+TraySense can display up to four connected Bluetooth peripherals when Windows exposes a numeric battery percentage. The battery and AI helpers are embedded in the single executable and extracted to a temporary folder while the application runs. The helper refreshes every 30 seconds after a completed scan; slow scans can take longer. Right-click the bar to enable or disable the indicators and inspect device names. The feature does not run while TraySense is elevated. Proprietary 2.4 GHz receiver protocols and Bluetooth GATT fallback are not implemented, so some devices will not appear. Windows may expose an older device-reported value; it does not provide a reliable measurement timestamp in this path.
+
+Discovery and display concepts were informed by [BT-Device-Battery-Info](https://github.com/borferkic/BT-Device-Battery-Info) and [taskbar-battery-widget](https://github.com/Gabrielfch/taskbar-battery-widget), both MIT-licensed. No source code from those projects is bundled.
+
+Build `TraySense++.exe` with `build.bat msvc` using the .NET 10 SDK, Windows SDK, and Visual Studio C++ Build Tools. The build publishes both embedded helpers before compiling the main application.

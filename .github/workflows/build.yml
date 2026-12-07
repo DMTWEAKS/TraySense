@@ -25,22 +25,26 @@ jobs:
             echo "traysense.c says v$v but the tag is $GITHUB_REF_NAME"
             exit 1
           fi
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
       - name: Install MinGW-w64
         run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
       - name: Build
         run: ./build.sh
       - name: Checksum
-        run: sha256sum TraySense.exe | tee TraySense.exe.sha256
+        run: sha256sum TraySense++.exe | tee TraySense++.exe.sha256
       - if: github.event_name != 'pull_request'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: TraySense.exe
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+          subject-path: TraySense++.exe
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: TraySense
           path: |
-            TraySense.exe
-            TraySense.exe.sha256
+            TraySense++.exe
+            TraySense++.exe.sha256
 
   linux:
     runs-on: ubuntu-22.04
@@ -90,7 +94,7 @@ jobs:
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: |
-            TraySense.exe
-            TraySense.exe.sha256
+            TraySense++.exe
+            TraySense++.exe.sha256
             TraySense-linux-x86_64.tar.gz
             TraySense-linux-x86_64.tar.gz.sha256
