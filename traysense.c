@@ -20,6 +20,9 @@
 #include <bcrypt.h>
 #include <sddl.h>
 #include <uiautomationclient.h>
+#ifdef small
+#undef small  /* rpcndr.h (MSVC) defines small as char */
+#endif
 
 static HMODULE sysdll(const wchar_t *name)
 {
@@ -657,7 +660,7 @@ static void pio_init(void)
     if (g_pio != INVALID_HANDLE_VALUE) { CloseHandle(g_pio); g_pio = INVALID_HANDLE_VALUE; }
     unsigned b;
 #ifdef _MSC_VER
-    int r[4]; __cpuid(r, 0); b = (unsigned)r[1];
+    int cpu[4]; __cpuid(cpu, 0); b = (unsigned)cpu[1];
 #else
     unsigned a, c, d;
     if (!__get_cpuid(0, &a, &b, &c, &d)) b = 0;
@@ -1621,8 +1624,16 @@ static int scan_one(HWND tb, int primary, LONG *outTray, LONG *outApps, LONG *ou
     int appsR = tr.left, trayL = tr.right, apps = 0;
     for (int i = 0; i < n; i++)
         if (app[i] && rc[i].right > appsR) { appsR = rc[i].right; apps = 1; }
+    /* Widgets of other programs that already sit left of this bar are not in the way. Making room for them
+       anyway makes two widgets that both avoid each other leapfrog to the left on every scan, until this bar
+       is squeezed against the app buttons. */
+    LONG ourL = LONG_MAX;
+    for (int i = 0; i < MAX_BARS; i++) {
+        RECT br;
+        if (g_bars[i].tb == tb && g_bars[i].wnd && IsWindowVisible(g_bars[i].wnd) && GetWindowRect(g_bars[i].wnd, &br)) ourL = br.left;
+    }
     for (int i = 0; i < n; i++)
-        if (!app[i] && rc[i].left >= appsR && rc[i].left < trayL) trayL = rc[i].left;
+        if (!app[i] && rc[i].left >= appsR && rc[i].left < trayL && (ourL == LONG_MAX || rc[i].right > ourL + 2)) trayL = rc[i].left;
     HWND tn = FindWindowExW(tb, NULL, L"TrayNotifyWnd", NULL);
     RECT nr;
     if (tn && GetWindowRect(tn, &nr) && nr.right > nr.left && nr.left < trayL) trayL = nr.left;
@@ -2010,6 +2021,58 @@ static void find_groups(SEG *sg, int n)
     }
 }
 
+/* Draws the text segments again at screen size with ClearType, the way the shell draws its own taskbar text,
+   and replaces the 4x supersampled text (which comes out heavier than the shell's own text). The coverage is
+   the darkness of black text on white (or the lightness of white text on black). */
+static HFONT font_1x(HFONT big)
+{
+    LOGFONTW lf;
+    if (!big || !GetObjectW(big, sizeof lf, &lf)) return NULL;
+    lf.lfHeight /= SS;
+    lf.lfQuality = CLEARTYPE_QUALITY;
+    return CreateFontIndirectW(&lf);
+}
+
+static void text_1x(const SEG *sg, int n, const BYTE *segmap, DWORD *px, int W, int H)
+{
+    BITMAPINFO bi; ZeroMemory(&bi, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    DWORD *tp;
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&tp, NULL, 0);
+    HFONT fn = font_1x(bar->font), fs = font_1x(bar->small);
+    if (bm && fn && fs) {
+        HGDIOBJ ob = SelectObject(dc, bm), of = SelectObject(dc, fn);
+        for (int i = 0; i < W * H; i++) tp[i] = g_light ? 0xFFFFFF : 0;
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, g_light ? RGB(0, 0, 0) : RGB(255, 255, 255));
+        for (int i = 0; i < n; i++) {
+            if (sg[i].glyph) continue;
+            SelectObject(dc, sg[i].f ? fs : fn);
+            TextOutW(dc, (sg[i].x + SS / 2) / SS, (sg[i].y + SS / 2) / SS, sg[i].t, lstrlenW(sg[i].t));
+        }
+        GdiFlush();
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                int k = segmap[y * W + x];
+                if (!k || sg[k - 1].glyph) continue;
+                DWORD v = tp[y * W + x], c3 = ((v & 0xFF) + ((v >> 8) & 0xFF) + ((v >> 16) & 0xFF)) / 3;
+                DWORD a = (g_light ? 255 - c3 : c3) * sg[k - 1].al / 255;
+                COLORREF c = sg[k - 1].c;
+                px[y * W + x] = a ? (a << 24) | ((GetRValue(c) * a / 255) << 16) | ((GetGValue(c) * a / 255) << 8) | (GetBValue(c) * a / 255)
+                                  : 0x01000000;
+            }
+        SelectObject(dc, of);
+        SelectObject(dc, ob);
+    }
+    if (fn) DeleteObject(fn);
+    if (fs) DeleteObject(fs);
+    if (bm) DeleteObject(bm);
+    DeleteDC(dc);
+}
+
 static void bar_draw(int force)
 {
     static BYTE gc[64 * 64], lut[256];
@@ -2179,6 +2242,7 @@ static void bar_draw(int force)
                               : 0x01000000;
         }
     SelectObject(mdc, bmp);
+    text_1x(sg, n, segmap, px, W, H);
     HeapFree(GetProcessHeap(), 0, segmap);
 
     int gs = SC(16);
