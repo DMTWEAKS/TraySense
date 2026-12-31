@@ -129,7 +129,7 @@ static int copy_self(const wchar_t *dst)
     LARGE_INTEGER sz, zero = { 0 };
     DWORD got, w;
     int ok = 0;
-    if (g_self == INVALID_HANDLE_VALUE || !GetFileSizeEx(g_self, &sz) || sz.QuadPart <= 0 || sz.QuadPart > (16 << 20))
+    if (g_self == INVALID_HANDLE_VALUE || !GetFileSizeEx(g_self, &sz) || sz.QuadPart <= 0 || sz.QuadPart > (256 << 20))
         return 0;
     BYTE *buf = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)sz.QuadPart);
     if (!buf) return 0;
@@ -657,7 +657,7 @@ static void pio_init(void)
     if (g_pio != INVALID_HANDLE_VALUE) { CloseHandle(g_pio); g_pio = INVALID_HANDLE_VALUE; }
     unsigned b;
 #ifdef _MSC_VER
-    int r[4]; __cpuid(r, 0); b = (unsigned)r[1];
+    int cpuinfo[4]; __cpuid(cpuinfo, 0); b = (unsigned)cpuinfo[1];
 #else
     unsigned a, c, d;
     if (!__get_cpuid(0, &a, &b, &c, &d)) b = 0;
@@ -1233,6 +1233,20 @@ static void tray(int m, DWORD op)
     Shell_NotifyIconW(op, &n);
 }
 
+#define APP_TRAY_ID 1000
+static int g_barHidden;
+static HICON g_appIcon;
+static void app_tray(DWORD op)
+{
+    NOTIFYICONDATAW n; ZeroMemory(&n, sizeof n);
+    n.cbSize = sizeof n; n.hWnd = g_wnd; n.uID = APP_TRAY_ID;
+    n.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+    n.uCallbackMessage = WM_TRAY;
+    n.hIcon = g_appIcon;
+    lstrcpynW(n.szTip, L"TraySense", ARRAYSIZE(n.szTip));
+    Shell_NotifyIconW(op, &n);
+}
+
 enum { MODE_BAR, MODE_TRAY };
 static DWORD          g_mode = MODE_BAR;
 static LONG           g_offset;
@@ -1420,14 +1434,15 @@ static void tray_refresh(int force)
     }
 }
 
+static int is_admin(void);
 #define MAX_BARS 8
 typedef struct {
     HWND wnd, tb;
     int child, primary, W, H, compact, wideW, fontDpi, icoOK[4];
-    RECT lastPos, grc[8];
-    int ngrp, gid[8], vert;
-    wchar_t sig[320];
-    HFONT font, small, ico;
+    RECT lastPos, grc[12];
+    int ngrp, gid[12], vert;
+    wchar_t sig[480];
+    HFONT font, smallFont, ringFont, ico;
     HBITMAP big;
     DWORD *bp;
     int bigW, bigH;
@@ -1441,8 +1456,8 @@ static int   g_dpi = 96;
 static DWORD g_where = SHOW_MAIN, g_pos = POS_TRAY, g_rows = ROWS_AUTO;
 
 typedef struct { int glyph, sh, x, y, w, h, al, f; wchar_t t[16]; COLORREF c; } SEG;
-enum { G_CPU, G_RAM, G_GPU, G_DISK, G_NET, G_BAT };
-#define DRAWN(sh) ((sh) == G_GPU || (sh) == G_NET || (sh) == G_BAT)
+enum { G_CPU, G_RAM, G_GPU, G_DISK, G_NET, G_BAT, G_CLAUDE, G_CHATGPT, G_BATTERY = 100 };
+#define DRAWN(sh) ((sh) == G_GPU || (sh) == G_NET || (sh) == G_BAT || (sh) >= G_CLAUDE)
 
 static int SC(int v) { return MulDiv(v, g_dpi, 96); }
 
@@ -1494,7 +1509,8 @@ static LRESULT CALLBACK barproc(HWND w, UINT msg, WPARAM wp, LPARAM lp);
 static void bar_create(HWND tb, int primary)
 {
     if (bar->font) DeleteObject(bar->font);
-    if (bar->small) DeleteObject(bar->small);
+    if (bar->smallFont) DeleteObject(bar->smallFont);
+    if (bar->ringFont) DeleteObject(bar->ringFont);
     if (bar->ico) DeleteObject(bar->ico);
     if (bar->big) DeleteObject(bar->big);
     ZeroMemory(bar, sizeof *bar);
@@ -1524,7 +1540,8 @@ static void bar_destroy(BAR *b)
     b->wnd = NULL;
     if (w && IsWindow(w)) DestroyWindow(w);
     if (b->font) DeleteObject(b->font);
-    if (b->small) DeleteObject(b->small);
+    if (b->smallFont) DeleteObject(b->smallFont);
+    if (b->ringFont) DeleteObject(b->ringFont);
     if (b->ico) DeleteObject(b->ico);
     if (b->big) DeleteObject(b->big);
     ZeroMemory(b, sizeof *b);
@@ -1734,22 +1751,36 @@ static void bar_place(void)
         SetWindowPos(bar->wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
+/* Green, orange or red depending on the value. Metrics without limits keep `normal`. */
+static COLORREF level_color(int m, double v, COLORREF normal)
+{
+    double warn, crit;
+    if (m == M_RAM || m == M_VRAM) { warn = 70; crit = 85; }
+    else if (m == M_CPUT || m == M_GPUT) { warn = 65; crit = 80; }
+    else if (m == M_DISKT) { warn = 55; crit = 65; }
+    else return normal;
+    if (v >= crit) return g_light ? RGB(200, 25, 25) : RGB(255, 75, 65);
+    if (v >= warn) return g_light ? RGB(195, 95, 0) : RGB(255, 170, 55);
+    return g_light ? RGB(20, 130, 50) : RGB(118, 215, 90);
+}
+
 static void seg_pct(SEG *s, int m, COLORREF fg)
 {
     s->glyph = 0; s->c = fg; s->al = 255;
     if (!g_ok[m]) lstrcpyW(s->t, L"--");
-    else _snwprintf(s->t, 16, L"%d%%", (int)(g_val[m] + 0.5));
+    else {
+        _snwprintf(s->t, 16, L"%d%%", (int)(g_val[m] + 0.5));
+        s->c = level_color(m, (int)(g_val[m] + 0.5), fg);
+    }
     s->t[15] = 0;
 }
 static void seg_temp(SEG *s, int m, COLORREF fg)
 {
-    double hot = m == M_DISKT ? 65 : 80, crit = m == M_DISKT ? 75 : 90;
     s->glyph = 0; s->c = fg; s->al = 255;
     if (!g_ok[m]) { lstrcpyW(s->t, L"--\x00B0"); return; }
     double t = g_val[m];
     _snwprintf(s->t, 16, L"%d\x00B0", (int)(t + 0.5)); s->t[15] = 0;
-    if (t >= crit) s->c = g_light ? RGB(200, 25, 25) : RGB(255, 75, 65);
-    else if (t >= hot) s->c = g_light ? RGB(195, 95, 0) : RGB(255, 170, 55);
+    s->c = level_color(m, (int)(t + 0.5), fg);
 }
 static void seg_label(SEG *s, const wchar_t *t, COLORREF fg)
 {
@@ -1816,6 +1847,289 @@ static void draw_bat(HDC dc, int x0, int y0, int sz)
 #undef BY
 }
 
+/* Embedded helpers are extracted into a new per-process temporary directory.
+   They are never launched from an elevated TraySense instance. */
+static wchar_t g_helperDir[MAX_PATH];
+static int helper_extract(int resourceId, const wchar_t *name, wchar_t *out)
+{
+    if (!g_helperDir[0]) {
+        wchar_t base[MAX_PATH], guid[40]; GUID id;
+        DWORD n = GetTempPathW(MAX_PATH, base);
+        if (!n || n >= MAX_PATH - 80 || FAILED(CoCreateGuid(&id)) || !StringFromGUID2(&id, guid, ARRAYSIZE(guid))) return 0;
+        _snwprintf(g_helperDir, MAX_PATH, L"%sTraySense-%s", base, guid); g_helperDir[MAX_PATH - 1] = 0;
+        if (!CreateDirectoryW(g_helperDir, NULL)) { g_helperDir[0] = 0; return 0; }
+    }
+    if (lstrlenW(g_helperDir) + lstrlenW(name) + 2 >= MAX_PATH) return 0;
+    _snwprintf(out, MAX_PATH, L"%s\\%s", g_helperDir, name); out[MAX_PATH - 1] = 0;
+    DWORD attr = GetFileAttributesW(out);
+    if (attr != INVALID_FILE_ATTRIBUTES) return !(attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+    HMODULE self = GetModuleHandleW(NULL);
+    HRSRC r = FindResourceW(self, MAKEINTRESOURCEW(resourceId), (LPCWSTR)RT_RCDATA);
+    HGLOBAL loaded = r ? LoadResource(self, r) : NULL;
+    const void *data = loaded ? LockResource(loaded) : NULL;
+    DWORD size = r ? SizeofResource(self, r) : 0, wrote = 0;
+    if (!data || !size) return 0;
+    HANDLE f = CreateFileW(out, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    int ok = WriteFile(f, data, size, &wrote, NULL) && wrote == size;
+    CloseHandle(f);
+    if (!ok) DeleteFileW(out);
+    return ok;
+}
+static void helper_cleanup(HANDLE *process, const wchar_t *name)
+{
+    if (*process) {
+        if (WaitForSingleObject(*process, 0) == WAIT_TIMEOUT) {
+            TerminateProcess(*process, 0);
+            WaitForSingleObject(*process, 5000);
+        }
+        CloseHandle(*process); *process = NULL;
+    }
+    if (g_helperDir[0]) {
+        wchar_t path[MAX_PATH];
+        _snwprintf(path, MAX_PATH, L"%s\\%s", g_helperDir, name); path[MAX_PATH - 1] = 0;
+        DeleteFileW(path);
+    }
+}
+
+/* AI usage. AiUsage.exe (see ai-usage/) asks Claude Code and Codex and writes a
+   tab separated file; this side only reads it and never touches credentials. */
+enum { AI_CLAUDE, AI_CHATGPT, AI_N };
+enum { W_SESSION, W_WEEKLY, W_N };
+#define AI_STALE 900
+typedef struct { int ok; double used; long long reset, captured; } AIWIN;
+static AIWIN   g_ai[AI_N][W_N];
+static wchar_t g_aiErr[AI_N][200];
+static const wchar_t *g_aiWhy; /* why the helper is not running */
+static const wchar_t *AI_NAME[AI_N] = { L"Claude", L"ChatGPT (Codex)" };
+static const wchar_t *AI_WIN[W_N] = { L"Session", L"Weekly" };
+static HICON   g_aiIcon[AI_N];
+static int     g_aiIconSize;
+static HANDLE  g_aiProc;
+static DWORD   g_aiMask = (1u << AI_N) - 1;
+static wchar_t g_aiFile[MAX_PATH];
+
+static long long unix_now(void)
+{
+    FILETIME f;
+    GetSystemTimeAsFileTime(&f);
+    return (long long)((((ULONGLONG)f.dwHighDateTime << 32 | f.dwLowDateTime) - 116444736000000000ULL) / 10000000ULL);
+}
+
+static int ai_file(void)
+{
+    if (g_aiFile[0]) return 1;
+    wchar_t dir[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", dir, MAX_PATH);
+    if (!n || n > MAX_PATH - 40) return 0;
+    lstrcatW(dir, L"\\TraySense");
+    CreateDirectoryW(dir, NULL);
+    _snwprintf(g_aiFile, MAX_PATH, L"%s\\ai-usage.tsv", dir);
+    g_aiFile[MAX_PATH - 1] = 0;
+    return 1;
+}
+
+/* Restart the embedded helper at most once a minute; never run it elevated. */
+static void ai_start(void)
+{
+    static ULONGLONG last;
+    if (g_aiProc) {
+        if (WaitForSingleObject(g_aiProc, 0) == WAIT_TIMEOUT) return;
+        CloseHandle(g_aiProc);
+        g_aiProc = NULL;
+    }
+    ULONGLONG now = GetTickCount64();
+    if (last && now - last < 60000) return;
+    last = now;
+    const wchar_t *why = NULL;
+    wchar_t exe[MAX_PATH], cmd[2 * MAX_PATH + 64];
+    if (is_admin()) why = L"No disponible con TraySense ejecutado como administrador.";
+    else if (!ai_file() || !helper_extract(103, L"AiUsage.exe", exe)) why = L"No se pudo preparar el componente integrado de IA.";
+    else {
+        _snwprintf(cmd, ARRAYSIZE(cmd), L"\"%s\" %lu \"%s\"", exe, GetCurrentProcessId(), g_aiFile);
+        cmd[ARRAYSIZE(cmd) - 1] = 0;
+        STARTUPINFOW si; ZeroMemory(&si, sizeof si); si.cb = sizeof si;
+        PROCESS_INFORMATION pi;
+        if (CreateProcessW(exe, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            g_aiProc = pi.hProcess;
+        } else why = L"No se pudo iniciar el componente integrado de IA.";
+    }
+    g_aiWhy = why;
+}
+
+static void ai_read(void)
+{
+    if (!ai_file()) return;
+    HANDLE f = CreateFileW(g_aiFile, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    char raw[4096];
+    wchar_t text[4096];
+    DWORD got = 0;
+    BOOL done = ReadFile(f, raw, sizeof raw - 1, &got, NULL);
+    CloseHandle(f);
+    if (!done || !got) return;
+    int len = MultiByteToWideChar(CP_UTF8, 0, raw, (int)got, text, 4095);
+    text[len] = 0;
+    ZeroMemory(g_ai, sizeof g_ai);
+    ZeroMemory(g_aiErr, sizeof g_aiErr);
+    for (wchar_t *line = text + (text[0] == 0xFEFF), *next; line && *line; line = next) {
+        next = wcschr(line, L'\n');
+        if (next) *next++ = 0;
+        line[wcscspn(line, L"\r")] = 0;
+        wchar_t *col[5] = { line };
+        int nc = 1;
+        for (wchar_t *c = line; *c && nc < 5; c++)
+            if (*c == L'\t') { *c = 0; col[nc++] = c + 1; }
+        int err = !lstrcmpW(col[0], L"error");
+        if (nc < (err ? 3 : 5)) continue;
+        int a = !lstrcmpW(col[err], L"Claude") ? AI_CLAUDE : !lstrcmpW(col[err], L"ChatGPT") ? AI_CHATGPT : -1;
+        if (a < 0) continue;
+        if (err) { lstrcpynW(g_aiErr[a], col[2], 200); continue; }
+        AIWIN *w = &g_ai[a][!lstrcmpW(col[1], L"Weekly") ? W_WEEKLY : W_SESSION];
+        w->ok = 1;
+        w->used = wcstod(col[2], NULL);
+        w->reset = _wtoi64(col[3]);
+        w->captured = _wtoi64(col[4]);
+    }
+}
+
+/* What is left to spend, not what was spent. */
+static double ai_left(const AIWIN *w) { return w->used < 0 ? 100 : w->used > 100 ? 0 : 100 - w->used; }
+
+static COLORREF ai_color(double left, COLORREF normal)
+{
+    if (left <= 10) return g_light ? RGB(200, 25, 25) : RGB(255, 75, 65);
+    if (left <= 30) return g_light ? RGB(195, 95, 0) : RGB(255, 170, 55);
+    return normal;
+}
+
+/* ChatGPT shows one window: the weekly one, or the session one if it is all there is. */
+static int ai_shows(int a, int win)
+{
+    if (a != AI_CHATGPT) return 1;
+    return win == (!g_ai[a][W_WEEKLY].ok && g_ai[a][W_SESSION].ok ? W_SESSION : W_WEEKLY);
+}
+
+static void seg_ai(SEG *s, int a, int win, COLORREF fg)
+{
+    const AIWIN *w = &g_ai[a][win];
+    long long now = unix_now();
+    s->glyph = 0; s->c = fg; s->al = 255;
+    if (!w->ok || (w->reset && w->reset <= now)) { lstrcpyW(s->t, L"--"); return; } /* reset 0: no window running */
+    _snwprintf(s->t, 16, L"%d%%", (int)(ai_left(w) + 0.5)); s->t[15] = 0;
+    if (now - w->captured > AI_STALE) s->c = g_light ? RGB(120, 120, 120) : RGB(140, 140, 140);
+    else s->c = ai_color(ai_left(w), fg);
+}
+
+/* Colour icons (resources 2 and 3), drawn over the finished bar bitmap. */
+static void ai_icons(HDC dc, const SEG *sg, int n)
+{
+    for (int i = 0; i < n; i++) {
+        if (!sg[i].glyph || sg[i].sh < G_CLAUDE || sg[i].sh > G_CHATGPT) continue;
+        int size = sg[i].w / SS;
+        if (size != g_aiIconSize) {
+            for (int a = 0; a < AI_N; a++) {
+                if (g_aiIcon[a]) DestroyIcon(g_aiIcon[a]);
+                g_aiIcon[a] = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(2 + a), IMAGE_ICON,
+                                                size, size, 0);
+            }
+            g_aiIconSize = size;
+        }
+        HICON ic = g_aiIcon[sg[i].sh - G_CLAUDE];
+        if (ic) DrawIconEx(dc, sg[i].x / SS, sg[i].y / SS, ic, size, size, 0, NULL, DI_NORMAL);
+    }
+}
+
+/* The helper exposes only levels Windows reports for connected Bluetooth devices. */
+#define BAT_MAX 4
+typedef struct { wchar_t name[96], id[65]; int kind, percent, hidden; } BATDEV;
+static BATDEV g_bat[BAT_MAX];
+static int g_batCount;
+static DWORD g_batEnabled = 1, g_batRing = 1;
+static HANDLE g_batProc;
+static wchar_t g_batFile[MAX_PATH];
+
+static void battery_read(void)
+{
+    if (!g_batEnabled) { g_batCount = 0; return; }
+    if (!g_batProc || WaitForSingleObject(g_batProc, 0) != WAIT_TIMEOUT) {
+        static ULONGLONG last;
+        if (g_batProc) { CloseHandle(g_batProc); g_batProc = NULL; }
+        g_batCount = 0;
+        ULONGLONG now = GetTickCount64();
+        if (last && now - last < 60000) return;
+        last = now;
+        if (is_admin()) return; /* Never execute a user-writable helper elevated. */
+        wchar_t exe[MAX_PATH], cmd[2 * MAX_PATH + 64], dir[MAX_PATH];
+        DWORD d = GetEnvironmentVariableW(L"LOCALAPPDATA", dir, MAX_PATH);
+        if (!d || d > MAX_PATH - 50 || !helper_extract(104, L"PeripheralBattery.exe", exe)) return;
+        lstrcatW(dir, L"\\TraySense"); CreateDirectoryW(dir, NULL);
+        _snwprintf(g_batFile, MAX_PATH, L"%s\\peripherals-%lu.tsv", dir, GetCurrentProcessId());
+        g_batFile[MAX_PATH - 1] = 0; DeleteFileW(g_batFile);
+        _snwprintf(cmd, ARRAYSIZE(cmd), L"\"%s\" %lu \"%s\"", exe, GetCurrentProcessId(), g_batFile);
+        cmd[ARRAYSIZE(cmd)-1] = 0;
+        STARTUPINFOW si; PROCESS_INFORMATION pi;
+        ZeroMemory(&si, sizeof si); si.cb = sizeof si;
+        if (CreateProcessW(exe, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+            CloseHandle(pi.hThread); g_batProc = pi.hProcess;
+        }
+        return;
+    }
+    HANDLE f = CreateFileW(g_batFile, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) { g_batCount = 0; return; }
+    FILETIME ft, now; ULARGE_INTEGER stamp, current;
+    if (!GetFileTime(f, NULL, NULL, &ft)) { CloseHandle(f); g_batCount = 0; return; }
+    GetSystemTimeAsFileTime(&now); stamp.LowPart = ft.dwLowDateTime; stamp.HighPart = ft.dwHighDateTime;
+    current.LowPart = now.dwLowDateTime; current.HighPart = now.dwHighDateTime;
+    if (current.QuadPart > stamp.QuadPart && current.QuadPart - stamp.QuadPart > 120ULL * 10000000ULL) { CloseHandle(f); g_batCount = 0; return; }
+    char raw[8192]; wchar_t txt[8192]; DWORD got = 0;
+    BOOL ok = ReadFile(f, raw, sizeof raw - 1, &got, NULL); CloseHandle(f);
+    if (!ok) return;
+    int len = MultiByteToWideChar(CP_UTF8, 0, raw, (int)got, txt, ARRAYSIZE(txt)-1); txt[len] = 0;
+    g_batCount = 0;
+    wchar_t *line = txt;
+    while (*line && g_batCount < BAT_MAX) {
+        wchar_t *next = wcschr(line, L'\n'); if (next) *next++ = 0;
+        wchar_t *a = wcschr(line, L'\t'); if (a) { *a++ = 0; wchar_t *b = wcschr(a, L'\t');
+            if (b) { *b++ = 0; wchar_t *id = wcschr(b, L'\t'); if (id) *id++ = 0; int v = _wtoi(b);
+                int validId = id && lstrlenW(id) == 64;
+                if (validId) for (int j = 0; j < 64; j++) if (!((id[j] >= L'0' && id[j] <= L'9') || (id[j] >= L'A' && id[j] <= L'F'))) validId = 0;
+                if (validId && *b >= L'0' && *b <= L'9' && v >= 0 && v <= 100) {
+                    BATDEV *x = &g_bat[g_batCount++]; lstrcpynW(x->name, *line ? line : L"Bluetooth", ARRAYSIZE(x->name));
+                    lstrcpynW(x->id, id, ARRAYSIZE(x->id));
+                    DWORD hidden = 0, bytes = sizeof hidden;
+                    RegGetValueW(HKEY_CURRENT_USER, REGKEY L"\\HiddenPeripherals", x->id, RRF_RT_REG_DWORD, NULL, &hidden, &bytes);
+                    x->hidden = hidden != 0;
+                    x->kind = !lstrcmpW(a, L"mouse") ? 1 : !lstrcmpW(a, L"keyboard") ? 2 : !lstrcmpW(a, L"headset") ? 3 : 0; x->percent = v;
+                }
+            }
+        }
+        if (!next) break; line = next;
+    }
+}
+
+static void draw_battery_device(HDC dc, int x, int y, int size, int kind)
+{
+    int w = size / 16; if (w < 1) w = 1;
+    HPEN pen = CreatePen(PS_SOLID, w, RGB(255,255,255));
+    HGDIOBJ op = SelectObject(dc, pen), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    if (kind == 1) {
+        RoundRect(dc, x+size*4/16, y+size/16, x+size*12/16, y+size*15/16, size/2, size/2);
+        MoveToEx(dc, x+size/2, y+size*3/16, NULL); LineTo(dc, x+size/2, y+size*7/16);
+    } else if (kind == 2) {
+        RoundRect(dc, x+size/16, y+size*4/16, x+size*15/16, y+size*12/16, size/5, size/5);
+        for (int i=0;i<4;i++) { MoveToEx(dc,x+size*(3+i*3)/16,y+size*6/16,NULL); LineTo(dc,x+size*(3+i*3)/16,y+size*8/16); }
+        MoveToEx(dc,x+size*4/16,y+size*10/16,NULL); LineTo(dc,x+size*12/16,y+size*10/16);
+    } else if (kind == 3) {
+        Arc(dc, x+size*2/16,y+size/16,x+size*14/16,y+size*14/16,x+size*2/16,y+size*9/16,x+size*14/16,y+size*9/16);
+        Rectangle(dc,x+size*2/16,y+size*8/16,x+size*5/16,y+size*14/16);
+        Rectangle(dc,x+size*11/16,y+size*8/16,x+size*14/16,y+size*14/16);
+    } else { RoundRect(dc,x+size*4/16,y+size/16,x+size*12/16,y+size*15/16,size/5,size/5); }
+    SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(pen);
+}
+
 static void draw_net(HDC dc, int x0, int y0, int sz)
 {
     int pw = sz / 16;
@@ -1876,15 +2190,18 @@ static void bar_fonts(HDC dc)
 {
     if (bar->font && bar->fontDpi == g_dpi) return;
     if (bar->font) DeleteObject(bar->font);
-    if (bar->small) DeleteObject(bar->small);
+    if (bar->smallFont) DeleteObject(bar->smallFont);
+    if (bar->ringFont) DeleteObject(bar->ringFont);
     if (bar->ico) DeleteObject(bar->ico);
     int tp = SC(14) * SS, sp = SC(12) * SS, ip = SC(16) * SS;
     bar->font = mkfont(dc, L"Segoe UI Variable Text", tp, FW_NORMAL);
     if (!bar->font) bar->font = mkfont(dc, L"Segoe UI", tp, FW_NORMAL);
     if (!bar->font) bar->font = CreateFontW(-tp, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Tahoma");
-    bar->small = mkfont(dc, L"Segoe UI Variable Text", sp, FW_NORMAL);
-    if (!bar->small) bar->small = mkfont(dc, L"Segoe UI", sp, FW_NORMAL);
-    if (!bar->small) bar->small = CreateFontW(-sp, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Tahoma");
+    bar->smallFont = mkfont(dc, L"Segoe UI Variable Text", sp, FW_NORMAL);
+    if (!bar->smallFont) bar->smallFont = mkfont(dc, L"Segoe UI", sp, FW_NORMAL);
+    if (!bar->smallFont) bar->smallFont = CreateFontW(-sp, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Tahoma");
+    bar->ringFont = mkfont(dc, L"Segoe UI", SC(9) * SS, FW_SEMIBOLD);
+    if (!bar->ringFont) bar->ringFont = CreateFontW(-SC(9) * SS, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Tahoma");
     bar->ico = mkfont(dc, L"Segoe Fluent Icons", ip, FW_NORMAL);
     if (!bar->ico) bar->ico = mkfont(dc, L"Segoe MDL2 Assets", ip, FW_NORMAL);
     for (int k = 0; k < 4; k++) {
@@ -1929,6 +2246,9 @@ static int layout(HDC dc, SEG *sg, int n, int compact, int HB)
                 if (i) X += SC(14) * SS;
                 sg[i].w = sg[i].h = gs;
                 sg[i].y = HB / 2 - gs / 2;
+            } else if (sg[i].sh >= G_BATTERY) {
+                int size = SC(28) * SS; if (size > HB - 2 * SS) size = HB - 2 * SS;
+                X += SC(3) * SS; sg[i].w = sg[i].h = size; sg[i].y = (HB - size) / 2; sg[i].f = 2;
             } else {
                 X += (sg[i - 1].glyph ? SC(6) : sg[i].al < 255 || sg[i].t[0] == 0x2191 ? SC(9) :
                       sg[i - 1].al < 255 ? SC(4) : SC(5)) * SS;
@@ -1941,7 +2261,7 @@ static int layout(HDC dc, SEG *sg, int n, int compact, int HB)
         }
         return X + SC(4) * SS;
     }
-    SelectObject(dc, bar->small);
+    SelectObject(dc, bar->smallFont);
     ink(dc, L'0', &top, &h, &d1, &d2);
     GetTextMetricsW(dc, &tm);
     int gap = SC(3) * SS, yTop = HB / 2 - gap / 2 - h - top, yBot = HB / 2 + gap / 2 - top, yMid = HB / 2 - h / 2 - top;
@@ -1951,6 +2271,11 @@ static int layout(HDC dc, SEG *sg, int n, int compact, int HB)
             sg[i].x = X; sg[i].w = sg[i].h = gs; sg[i].y = HB / 2 - gs / 2; X += gs;
             i++;
             continue;
+        }
+        if (sg[i].sh >= G_BATTERY) {
+            int size = SC(28) * SS; if (size > HB - 2 * SS) size = HB - 2 * SS;
+            X += SC(3) * SS; sg[i].x = X; sg[i].w = sg[i].h = size; sg[i].y = (HB - size) / 2; sg[i].f = 2;
+            X += size; i++; continue;
         }
         int a = i, b = (i + 1 < n && !sg[i + 1].glyph && sg[i + 1].al == 255) ? i + 1 : -1;
         X += (sg[a - 1].glyph ? SC(5) : SC(7)) * SS;
@@ -1970,7 +2295,7 @@ static int layout_col(HDC dc, SEG *sg, int n, int WB)
 {
     int gs = SC(16) * SS, top, h, d1, d2, Y = SC(6) * SS;
     TEXTMETRICW tm;
-    SelectObject(dc, bar->small);
+    SelectObject(dc, bar->smallFont);
     ink(dc, L'0', &top, &h, &d1, &d2);
     GetTextMetricsW(dc, &tm);
     for (int i = 0; i < n; i++) {
@@ -1982,6 +2307,11 @@ static int layout_col(HDC dc, SEG *sg, int n, int WB)
             sg[i].y = Y;
             Y += gs + SC(4) * SS;
             continue;
+        }
+        if (sg[i].sh >= G_BATTERY) {
+            int size = SC(28) * SS; if (size > WB - 2 * SS) size = WB - 2 * SS;
+            sg[i].w = sg[i].h = size; sg[i].x = (WB - size) / 2; sg[i].y = Y; sg[i].f = 2;
+            Y += size + SC(4) * SS; continue;
         }
         sg[i].w = text_w(dc, sg[i].t);
         sg[i].h = tm.tmHeight;
@@ -1995,7 +2325,7 @@ static int layout_col(HDC dc, SEG *sg, int n, int WB)
 static void find_groups(SEG *sg, int n)
 {
     bar->ngrp = 0;
-    for (int i = 0; i < n && bar->ngrp < 8; i++) {
+    for (int i = 0; i < n && bar->ngrp < 12; i++) {
         if (!sg[i].glyph) continue;
         RECT r = { sg[i].x / SS, sg[i].y / SS, (sg[i].x + sg[i].w) / SS, (sg[i].y + sg[i].h) / SS };
         for (int k = i + 1; k < n && !sg[k].glyph; k++) {
@@ -2007,6 +2337,36 @@ static void find_groups(SEG *sg, int n)
         InflateRect(&r, SC(5), SC(4));
         bar->grc[bar->ngrp] = r;
         bar->gid[bar->ngrp++] = sg[i].sh;
+    }
+}
+
+/* Anti-aliased circular battery gauge on the premultiplied-alpha bar bitmap. */
+static void battery_ring(DWORD *px, int W, int H, const SEG *s, int percent)
+{
+    const double pi = 3.14159265358979323846;
+    double x0 = (double)s->x / SS, y0 = (double)s->y / SS, size = (double)s->w / SS;
+    double cx = x0 + size / 2.0, cy = y0 + size / 2.0;
+    double radius = size / 2.0 - 1.0, thickness = SC(2); if (thickness < 1.0) thickness = 1.0;
+    if (radius <= thickness) return;
+    if (percent < 0) percent = 0; if (percent > 100) percent = 100;
+    int left = (int)x0, top = (int)y0, right = (int)(x0 + size + 1), bottom = (int)(y0 + size + 1);
+    for (int y = top; y < bottom; y++) for (int x = left; x < right; x++) {
+        if (x < 0 || y < 0 || x >= W || y >= H) continue;
+        int active = 0, track = 0;
+        for (int sy = 0; sy < 4; sy++) for (int sx = 0; sx < 4; sx++) {
+            double dx = x + (sx + 0.5) / 4.0 - cx, dy = y + (sy + 0.5) / 4.0 - cy;
+            double r = sqrt(dx * dx + dy * dy);
+            if (r < radius - thickness || r > radius) continue;
+            double angle = atan2(dx, -dy); if (angle < 0) angle += 2 * pi;
+            if (percent == 100 || angle < 2 * pi * percent / 100.0) active++; else track++;
+        }
+        int alpha = (active * 255 + track * 55) / 16; if (!alpha) continue;
+        COLORREF c = s->c; DWORD old = px[y * W + x]; int oldA = (old >> 24) & 255;
+        int inv = 255 - alpha, a = alpha + oldA * inv / 255;
+        int red = GetRValue(c) * alpha / 255 + ((old >> 16) & 255) * inv / 255;
+        int green = GetGValue(c) * alpha / 255 + ((old >> 8) & 255) * inv / 255;
+        int blue = GetBValue(c) * alpha / 255 + (old & 255) * inv / 255;
+        px[y * W + x] = ((DWORD)a << 24) | ((DWORD)red << 16) | ((DWORD)green << 8) | blue;
     }
 }
 
@@ -2026,7 +2386,7 @@ static void bar_draw(int force)
     get_dpi();
     COLORREF fg = g_light ? RGB(0, 0, 0) : RGB(255, 255, 255);
 
-    SEG sg[32]; int n = 0;
+    SEG sg[48]; int n = 0;
     ZeroMemory(sg, sizeof sg);
     int cpuT = (g_mask & (1u << M_CPUT)) && g_ok[M_CPUT], cpuW = (g_mask & (1u << M_CPUW)) && g_ok[M_CPUW];
     if ((g_mask & (1u << M_CPU)) || cpuT || cpuW) {
@@ -2091,11 +2451,25 @@ static void bar_draw(int force)
         if (batW) seg_batw(&sg[n++], fg);
     }
 
-    wchar_t sig[320]; int p = _snwprintf(sig, 320, L"%d|%d|%d|%d|%d|%d|%d|", vert ? VW : H, vert, g_dpi, g_light, n, bar->compact,
+    for (int a = 0; a < AI_N; a++) {
+        if (!(g_aiMask >> a & 1)) continue;
+        sg[n].glyph = 1; sg[n].sh = G_CLAUDE + a; n++;
+        for (int k = 0; k < W_N; k++)
+            if (ai_shows(a, k)) seg_ai(&sg[n++], a, k, fg);
+    }
+    for (int b = 0; b < g_batCount; b++) {
+        if (g_bat[b].hidden) continue;
+        sg[n].glyph = 1; sg[n].sh = G_BATTERY + b; n++;
+        sg[n].sh = g_batRing ? G_BATTERY + b : 0; sg[n].al = 255; sg[n].c = g_bat[b].percent <= 15 ? RGB(235,70,70) : g_bat[b].percent <= 30 ? RGB(235,155,35) : fg;
+        _snwprintf(sg[n].t, 16, g_batRing ? L"%d" : L"%d%%", g_bat[b].percent); sg[n].t[15] = 0; n++;
+    }
+
+    wchar_t sig[480]; int p = _snwprintf(sig, 480, L"%d|%d|%d|%d|%d|%d|%d|", vert ? VW : H, vert, g_dpi, g_light, n, bar->compact,
                                          bat || batW ? (int)g_val[M_BAT] + 1000 * g_batCharging : -1);
-    for (int i = 0; i < n && p > 0 && p < 290; i++)
-        if (!sg[i].glyph) p += _snwprintf(sig + p, 320 - p, L"%s%06X|", sg[i].t, (unsigned)sg[i].c);
-    sig[319] = 0;
+    for (int i = 0; i < n && p > 0 && p < 450; i++)
+        if (!sg[i].glyph) p += _snwprintf(sig + p, 480 - p, L"%s%06X|", sg[i].t, (unsigned)sg[i].c);
+        else if (sg[i].sh >= G_BATTERY && sg[i].sh < G_BATTERY + g_batCount) p += _snwprintf(sig + p, 480 - p, L"b%d|", g_bat[sg[i].sh - G_BATTERY].kind);
+    sig[479] = 0;
     if (!force && !lstrcmpW(sig, bar->sig)) { bar_place(); return; }
     lstrcpyW(bar->sig, sig);
 
@@ -2113,7 +2487,7 @@ static void bar_draw(int force)
         HB = H * SS;
         bar->wideW = (layout(mdc, sg, n, 0, HB) + SS - 1) / SS;
         W = bar->compact ? (layout(mdc, sg, n, 1, HB) + SS - 1) / SS : bar->wideW;
-        if (W > 1024) W = 1024;
+        if (W > 1600) W = 1600;
     }
     int WB = W * SS;
     find_groups(sg, n);
@@ -2146,8 +2520,12 @@ static void bar_draw(int force)
     SetTextColor(mdc, RGB(255, 255, 255));
     for (int i = 0; i < n; i++) {
         if (sg[i].glyph) continue;
-        SelectObject(mdc, sg[i].f ? bar->small : bar->font);
-        TextOutW(mdc, sg[i].x, sg[i].y, sg[i].t, lstrlenW(sg[i].t));
+        SelectObject(mdc, sg[i].f == 2 ? bar->ringFont : sg[i].f ? bar->smallFont : bar->font);
+        if (sg[i].f == 2) {
+            int top, h, left, w; ink(mdc, L'0', &top, &h, &left, &w);
+            TextOutW(mdc, sg[i].x + (sg[i].w - text_w(mdc, sg[i].t)) / 2,
+                     sg[i].y + (sg[i].h - h) / 2 - top, sg[i].t, lstrlenW(sg[i].t));
+        } else TextOutW(mdc, sg[i].x, sg[i].y, sg[i].t, lstrlenW(sg[i].t));
         int x0 = sg[i].x / SS - 1, x1 = (sg[i].x + sg[i].w) / SS + 1, y0 = sg[i].y / SS, y1 = (sg[i].y + sg[i].h) / SS + 1;
         for (int y = y0 < 0 ? 0 : y0; y < y1 && y < H; y++)
             for (int x = x0 < 0 ? 0 : x0; x < x1 && x < W; x++) segmap[y * W + x] = (BYTE)(i + 1);
@@ -2155,6 +2533,7 @@ static void bar_draw(int force)
     for (int i = 0; i < n; i++)
         if (sg[i].glyph && sg[i].sh == G_GPU) draw_gpu(mdc, sg[i].x, sg[i].y, sg[i].w);
         else if (sg[i].glyph && sg[i].sh == G_NET) draw_net(mdc, sg[i].x, sg[i].y, sg[i].w);
+        else if (sg[i].glyph && sg[i].sh >= G_BATTERY && sg[i].sh < G_BATTERY + g_batCount) draw_battery_device(mdc, sg[i].x, sg[i].y, sg[i].w, g_bat[sg[i].sh - G_BATTERY].kind);
         else if (sg[i].glyph && sg[i].sh == G_BAT) draw_bat(mdc, sg[i].x, sg[i].y, sg[i].w);
     SelectObject(mdc, bar->ico ? bar->ico : bar->font);
     for (int i = 0; i < n; i++) {
@@ -2194,6 +2573,12 @@ static void bar_draw(int force)
                 px[Y * W + Xp] = (a << 24) | ((GetRValue(fg) * a / 255) << 16) | ((GetGValue(fg) * a / 255) << 8) | (GetBValue(fg) * a / 255);
             }
     }
+
+    for (int i = 0; i < n; i++)
+        if (!sg[i].glyph && sg[i].sh >= G_BATTERY && sg[i].sh < G_BATTERY + g_batCount)
+            battery_ring(px, W, H, &sg[i], g_bat[sg[i].sh - G_BATTERY].percent);
+    ai_icons(mdc, sg, n);
+    GdiFlush();
 
     POINT src = { 0, 0 }; SIZE sz = { W, H };
     BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
@@ -2336,13 +2721,108 @@ static void graph_hide(void)
     g_graphGid = -1;
 }
 
+static void ai_reset_text(const AIWIN *w, long long now, wchar_t *out, int n)
+{
+    static const wchar_t *DAY[7] = { L"dom", L"lun", L"mar", L"mi\x00E9", L"jue", L"vie", L"s\x00E1" L"b" };
+    ULONGLONG t = (ULONGLONG)w->reset * 10000000ULL + 116444736000000000ULL;
+    FILETIME f = { (DWORD)t, (DWORD)(t >> 32) };
+    SYSTEMTIME utc, loc;
+    if (!FileTimeToSystemTime(&f, &utc) || !SystemTimeToTzSpecificLocalTime(NULL, &utc, &loc)) { out[0] = 0; return; }
+    long long m = (w->reset - now + 59) / 60;
+    if (w->reset - now >= 86400)
+        _snwprintf(out, n, L"Reinicio: %s %d/%02d a las %02d:%02d", DAY[loc.wDayOfWeek], loc.wDay, loc.wMonth,
+                   loc.wHour, loc.wMinute);
+    else if (m >= 60)
+        _snwprintf(out, n, L"Reinicio en %lldh %lldm (%02d:%02d)", m / 60, m % 60, loc.wHour, loc.wMinute);
+    else
+        _snwprintf(out, n, L"Reinicio en %lldm (%02d:%02d)", m, loc.wHour, loc.wMinute);
+    out[n - 1] = 0;
+}
+
+static void ai_age_text(long long s, wchar_t *out, int n)
+{
+    if (s < 0) s = 0;
+    const wchar_t *old = s > AI_STALE ? L" (sin actualizar)" : L"";
+    if (s < 3600) _snwprintf(out, n, L"Dato de hace %lldm%s", s / 60, old);
+    else if (s < 86400) _snwprintf(out, n, L"Dato de hace %lldh%s", s / 3600, old);
+    else _snwprintf(out, n, L"Dato de hace %lldd%s", s / 86400, old);
+    out[n - 1] = 0;
+}
+
+/* Contents of the AI hover panel. With px == NULL it only measures. Returns the height. */
+static int ai_panel(HDC dc, DWORD *px, BYTE *cov, int W, int H, int a, COLORREF fg, COLORREF dim, COLORREF track)
+{
+    int pad = SC(10), gw = W - 2 * pad, lh = SC(17), bh = SC(6), y = pad;
+    long long now = unix_now();
+    SelectObject(dc, g_graphBold);
+    if (px) { SetTextColor(dc, fg); TextOutW(dc, pad, y, AI_NAME[a], lstrlenW(AI_NAME[a])); }
+    y += lh + SC(6);
+    for (int k = 0; k < W_N; k++) {
+        if (!ai_shows(a, k)) continue;
+        const AIWIN *w = &g_ai[a][k];
+        int live = w->ok && (!w->reset || w->reset > now);
+        wchar_t val[32] = L"--", info[96] = L"Sin datos de esta ventana", age[96] = L"";
+        if (live) {
+            _snwprintf(val, 32, L"%d%% disponible", (int)(ai_left(w) + 0.5));
+            if (w->reset) ai_reset_text(w, now, info, 96);
+            else lstrcpyW(info, k == W_SESSION ? L"Sin sesi\x00F3n activa" : L"Sin hora de reinicio");
+        } else if (w->ok) lstrcpyW(info, L"Ventana reiniciada; sin dato nuevo");
+        if (w->ok) ai_age_text(now - w->captured, age, 96);
+        if (px) {
+            SelectObject(dc, g_graphFont);
+            SetTextColor(dc, dim);
+            TextOutW(dc, pad, y, AI_WIN[k], lstrlenW(AI_WIN[k]));
+            SelectObject(dc, g_graphBold);
+            SetTextColor(dc, fg);
+            SIZE vs; GetTextExtentPoint32W(dc, val, lstrlenW(val), &vs);
+            TextOutW(dc, pad + gw - vs.cx, y, val, lstrlenW(val));
+        }
+        y += lh + SC(2);
+        if (px) {
+            GdiFlush();
+            coverage(gw, bh, 2, NULL, 0, bh * SS, cov);
+            blend(px, W, H, pad, y, cov, gw, bh, track, 255);
+            int fill = live ? (int)(gw * ai_left(w) / 100 + 0.5) : 0;
+            if (fill > 0) {
+                coverage(fill, bh, 2, NULL, 0, bh * SS, cov);
+                blend(px, W, H, pad, y, cov, fill, bh,
+                      ai_color(ai_left(w), g_light ? RGB(22, 150, 70) : RGB(118, 215, 90)), 255);
+            }
+        }
+        y += bh + SC(4);
+        SelectObject(dc, g_graphFont);
+        if (px) { SetTextColor(dc, dim); TextOutW(dc, pad, y, info, lstrlenW(info)); }
+        y += lh;
+        if (age[0]) {
+            if (px) TextOutW(dc, pad, y, age, lstrlenW(age));
+            y += lh;
+        }
+        y += SC(8);
+    }
+    if (g_aiWhy || g_aiErr[a][0]) {
+        wchar_t msg[240];
+        _snwprintf(msg, 240, L"No se ha podido actualizar: %s", g_aiWhy ? g_aiWhy : g_aiErr[a]); msg[239] = 0;
+        SelectObject(dc, g_graphFont);
+        RECT r = { pad, y, pad + gw, y };
+        DrawTextW(dc, msg, -1, &r, DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+        r.right = pad + gw;
+        if (px) {
+            SetTextColor(dc, g_light ? RGB(195, 95, 0) : RGB(255, 170, 55));
+            DrawTextW(dc, msg, -1, &r, DT_WORDBREAK | DT_NOPREFIX);
+        }
+        y = r.bottom + SC(8);
+    }
+    return y - SC(8) + pad;
+}
+
 static void graph_draw(void)
 {
     SERIES sr[8];
     BAR *b = g_graphBar;
     if (!g_graph || !b || !b->wnd || g_graphGid < 0) return;
-    int ns = group_series(g_graphGid, sr);
-    if (!ns) { graph_hide(); return; }
+    int ai = g_graphGid >= G_CLAUDE && g_graphGid <= G_CHATGPT ? g_graphGid - G_CLAUDE : -1;
+    int ns = ai < 0 ? group_series(g_graphGid, sr) : 0;
+    if (!ns && ai < 0) { graph_hide(); return; }
     bar = b;
     get_dpi();
     if (!g_graphFont || g_graphFontDpi != g_dpi) {
@@ -2356,6 +2836,11 @@ static void graph_draw(void)
     int W = gw + 2 * pad, H = pad + ns * row - SC(8) + pad;
     COLORREF bg = g_light ? RGB(249, 249, 249) : RGB(38, 38, 38), fg = g_light ? RGB(20, 20, 20) : RGB(240, 240, 240);
     COLORREF dim = g_light ? RGB(110, 110, 110) : RGB(160, 160, 160), grid = g_light ? RGB(225, 225, 225) : RGB(62, 62, 62);
+    if (ai >= 0) {
+        HDC measure = CreateCompatibleDC(NULL);
+        H = ai_panel(measure, NULL, NULL, W, 0, ai, fg, dim, grid);
+        DeleteDC(measure);
+    }
 
     BITMAPINFO bi; ZeroMemory(&bi, sizeof bi);
     bi.bmiHeader.biSize = sizeof bi.bmiHeader;
@@ -2370,6 +2855,7 @@ static void graph_draw(void)
     HGDIOBJ ob = SelectObject(dc, bm);
     for (int i = 0; i < W * H; i++) px[i] = (DWORD)(GetRValue(bg) << 16 | GetGValue(bg) << 8 | GetBValue(bg));
     SetBkMode(dc, TRANSPARENT);
+    if (ai >= 0) ai_panel(dc, px, cov, W, H, ai, fg, dim, grid);
 
     for (int k = 0; k < ns; k++) {
         int y0 = pad + k * row, gy = y0 + lh;
@@ -2381,7 +2867,7 @@ static void graph_draw(void)
         SetTextColor(dc, dim);
         TextOutW(dc, pad, y0, sr[k].name, lstrlenW(sr[k].name));
         SelectObject(dc, g_graphBold);
-        SetTextColor(dc, fg);
+        SetTextColor(dc, g_hcount && g_histOk[sr[k].m][last] ? level_color(sr[k].m, (int)(cur + 0.5), fg) : fg);
         SIZE vs; GetTextExtentPoint32W(dc, val, lstrlenW(val), &vs);
         TextOutW(dc, pad + gw - vs.cx, y0, val, lstrlenW(val));
         for (int x = 0; x < gw; x++) {
@@ -2479,7 +2965,7 @@ static void refresh(int force)
 {
     HWND tbs[MAX_BARS], main = FindWindowW(L"Shell_TrayWnd", NULL);
     tray_refresh(force);
-    if (g_mode != MODE_BAR) { bars_destroy(); return; }
+    if (g_mode != MODE_BAR || g_barHidden) { bars_destroy(); return; }
     int n = find_taskbars(tbs, MAX_BARS), others = n > (main != NULL);
     for (int i = 0; i < MAX_BARS; i++) {
         BAR *b = &g_bars[i];
@@ -2552,6 +3038,9 @@ static DWORD WINAPI sampler(void *unused)
 static void save(void)
 {
     RegSetKeyValueW(HKEY_CURRENT_USER, REGKEY, L"Mask3", REG_DWORD, &g_mask, sizeof g_mask);
+    RegSetKeyValueW(HKEY_CURRENT_USER, REGKEY, L"PeripheralBattery", REG_DWORD, &g_batEnabled, sizeof g_batEnabled);
+    RegSetKeyValueW(HKEY_CURRENT_USER, REGKEY, L"PeripheralBatteryRing", REG_DWORD, &g_batRing, sizeof g_batRing);
+    RegSetKeyValueW(HKEY_CURRENT_USER, REGKEY, L"AiMask", REG_DWORD, &g_aiMask, sizeof g_aiMask);
     RegSetKeyValueW(HKEY_CURRENT_USER, REGKEY, L"Interval", REG_DWORD, &g_interval, sizeof g_interval);
     RegSetKeyValueW(HKEY_CURRENT_USER, REGKEY, L"Mode", REG_DWORD, &g_mode, sizeof g_mode);
     RegSetKeyValueW(HKEY_CURRENT_USER, REGKEY, L"Offset", REG_DWORD, &g_offset, sizeof g_offset);
@@ -2570,6 +3059,13 @@ static void load(void)
         if (!RegGetValueW(HKEY_CURRENT_USER, REGKEY, L"Mask2", RRF_RT_REG_DWORD, NULL, &v, &sz) && (v & ((1u << M_TRAYN) - 1)))
             g_mask = v & ((1u << M_TRAYN) - 1);
     }
+    sz = sizeof v;
+    if (!RegGetValueW(HKEY_CURRENT_USER, REGKEY, L"PeripheralBattery", RRF_RT_REG_DWORD, NULL, &v, &sz)) g_batEnabled = !!v;
+    sz = sizeof v;
+    if (!RegGetValueW(HKEY_CURRENT_USER, REGKEY, L"PeripheralBatteryRing", RRF_RT_REG_DWORD, NULL, &v, &sz)) g_batRing = !!v;
+    sz = sizeof v;
+    if (!RegGetValueW(HKEY_CURRENT_USER, REGKEY, L"AiMask", RRF_RT_REG_DWORD, NULL, &v, &sz))
+        g_aiMask = v & ((1u << AI_N) - 1);
     sz = sizeof v;
     if (!RegGetValueW(HKEY_CURRENT_USER, REGKEY, L"Interval", RRF_RT_REG_DWORD, NULL, &v, &sz) && v >= 500 && v <= 60000)
         g_interval = v;
@@ -2932,6 +3428,21 @@ static void menu(void)
         }
         AppendMenuW(dst, MF_STRING | ((g_mask >> m & 1) ? MF_CHECKED : 0), 100 + m, lbl);
     }
+    if (g_mode == MODE_BAR) {
+        AppendMenuW(h, MF_STRING | ((g_aiMask >> AI_CLAUDE & 1) ? MF_CHECKED : 0), 400 + AI_CLAUDE, L"Claude usage");
+        AppendMenuW(h, MF_STRING | ((g_aiMask >> AI_CHATGPT & 1) ? MF_CHECKED : 0), 400 + AI_CHATGPT, L"ChatGPT usage");
+        AppendMenuW(h, MF_STRING | (g_batEnabled ? MF_CHECKED : 0), 410, L"Bluetooth peripheral batteries");
+        AppendMenuW(h, MF_STRING | (g_batRing ? MF_CHECKED : 0), 411, L"  Battery circular gauge");
+        if (g_batEnabled) {
+            for (int b = 0; b < g_batCount; b++) {
+                wchar_t label[140]; _snwprintf(label, ARRAYSIZE(label), L"  %.95s: %d%%", g_bat[b].name, g_bat[b].percent); label[ARRAYSIZE(label)-1] = 0;
+                AppendMenuW(h, MF_STRING | (!g_bat[b].hidden ? MF_CHECKED : 0), 420 + b, label);
+            }
+            if (is_admin()) AppendMenuW(h, MF_STRING | MF_GRAYED, 0, L"  Unavailable when running as administrator");
+            else if (!g_batProc) AppendMenuW(h, MF_STRING | MF_GRAYED, 0, L"  Integrated battery component unavailable");
+            else if (!g_batCount) AppendMenuW(h, MF_STRING | MF_GRAYED, 0, L"  No battery readings available");
+        }
+    }
     if (more) AppendMenuW(h, MF_POPUP, (UINT_PTR)more, L"More readings");
     if (g_stRunning) AppendMenuW(h, MF_STRING | MF_GRAYED, 370, L"Speed test running...");
     else if (g_stDown > 0) {
@@ -2992,6 +3503,23 @@ static void menu(void)
         if (cmd - 100 == M_CPUW && (nm >> M_CPUW & 1) && g_pioState != PIO_OK) cpu_temp_setup(0);
         InterlockedExchange(&g_rebuild, 1);
         SetEvent(g_wake);
+        refresh(1);
+        save();
+    } else if (cmd >= 420 && cmd < 420 + g_batCount) {
+        BATDEV *b = &g_bat[cmd - 420];
+        DWORD hidden = !b->hidden;
+        if (RegSetKeyValueW(HKEY_CURRENT_USER, REGKEY L"\\HiddenPeripherals", b->id, REG_DWORD, &hidden, sizeof hidden) == ERROR_SUCCESS) {
+            b->hidden = hidden; graph_hide(); refresh(1);
+        } else MessageBoxW(g_wnd, L"Could not save the peripheral visibility setting.", APP, MB_ICONWARNING);
+    } else if (cmd == 411) {
+        g_batRing = !g_batRing; graph_hide(); refresh(1); save();
+    } else if (cmd == 410) {
+        g_batEnabled = !g_batEnabled;
+        if (!g_batEnabled && g_batProc) { TerminateProcess(g_batProc, 0); CloseHandle(g_batProc); g_batProc = NULL; g_batCount = 0; }
+        refresh(1); save();
+    } else if (cmd >= 400 && cmd < 400 + AI_N) {
+        g_aiMask ^= 1u << (cmd - 400);
+        graph_hide();
         refresh(1);
         save();
     } else if (cmd >= 200 && cmd <= 202) {
@@ -3062,6 +3590,9 @@ static LRESULT CALLBACK wndproc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
     case WM_SAMPLED:
+        ai_start();
+        ai_read();
+        battery_read();
         hist_push();
         refresh(0);
         if (g_graphBar) graph_draw();
@@ -3126,7 +3657,27 @@ static LRESULT CALLBACK wndproc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         refresh(0);
         return 0;
     case WM_TRAY:
-        if (lp == WM_RBUTTONUP || lp == WM_LBUTTONUP || lp == WM_CONTEXTMENU) menu();
+        if (wp == APP_TRAY_ID) {
+            if (lp == WM_LBUTTONUP) {
+                if (g_mode != MODE_BAR) { g_mode = MODE_BAR; g_barHidden = 0; }
+                else g_barHidden = !g_barHidden;
+                graph_hide(); refresh(1);
+            } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
+                HMENU h = CreatePopupMenu(); POINT pt;
+                if (!h) return 0;
+                AppendMenuW(h, MF_STRING, 1, g_barHidden || g_mode != MODE_BAR ? L"Mostrar barra" : L"Ocultar barra");
+                AppendMenuW(h, MF_SEPARATOR, 0, NULL);
+                AppendMenuW(h, MF_STRING, 2, L"Salir");
+                GetCursorPos(&pt); SetForegroundWindow(w);
+                int cmd = TrackPopupMenu(h, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, w, NULL);
+                PostMessageW(w, WM_NULL, 0, 0); DestroyMenu(h);
+                if (cmd == 1) {
+                    if (g_mode != MODE_BAR) { g_mode = MODE_BAR; g_barHidden = 0; }
+                    else g_barHidden = !g_barHidden;
+                    graph_hide(); refresh(1);
+                } else if (cmd == 2) DestroyWindow(w);
+            }
+        } else if (lp == WM_RBUTTONUP || lp == WM_LBUTTONUP || lp == WM_CONTEXTMENU) menu();
         return 0;
     case WM_SETTINGCHANGE:
     case WM_DISPLAYCHANGE:
@@ -3143,6 +3694,8 @@ static LRESULT CALLBACK wndproc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         }
         return TRUE;
     case WM_DESTROY:
+        app_tray(NIM_DELETE);
+        if (g_appIcon) { DestroyIcon(g_appIcon); g_appIcon = NULL; }
         probation_clear();
         for (int m = 0; m < M_N; m++) if (g_shown[m]) tray(m, NIM_DELETE);
         bars_destroy();
@@ -3154,6 +3707,7 @@ static LRESULT CALLBACK wndproc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     if (msg == g_taskbarCreated && msg) {
+        app_tray(NIM_ADD);
         for (int m = 0; m < M_N; m++) g_shown[m] = 0;
         bars_destroy();
         refresh(1);
@@ -3227,6 +3781,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE prev, LPSTR cmd, int show)
 
     WNDCLASSW wc; ZeroMemory(&wc, sizeof wc);
     wc.lpfnWndProc = wndproc; wc.hInstance = hi; wc.lpszClassName = APP;
+    wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1));
     RegisterClassW(&wc);
     wc.lpfnWndProc = DefWindowProcW; wc.lpszClassName = L"TraySenseGraph";
     RegisterClassW(&wc);
@@ -3234,6 +3789,9 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE prev, LPSTR cmd, int show)
     wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     RegisterClassW(&wc);
     g_wnd = CreateWindowExW(WS_EX_TOOLWINDOW, APP, APP, WS_POPUP, 0, 0, 0, 0, NULL, NULL, hi, NULL);
+    g_appIcon = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                  GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+    if (g_appIcon) app_tray(NIM_ADD);
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     g_graph = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
                               L"TraySenseGraph", L"", WS_POPUP, 0, 0, 1, 1, NULL, NULL, hi, NULL);
@@ -3270,6 +3828,10 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE prev, LPSTR cmd, int show)
     g_quit = 1;
     SetEvent(g_wake);
     if (th) WaitForSingleObject(th, 2000);
+    helper_cleanup(&g_aiProc, L"AiUsage.exe");
+    helper_cleanup(&g_batProc, L"PeripheralBattery.exe");
+    if (g_batFile[0]) DeleteFileW(g_batFile);
+    if (g_helperDir[0]) RemoveDirectoryW(g_helperDir);
     reset_fonts();
     return 0;
 }

@@ -11,8 +11,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -25,29 +23,27 @@ jobs:
             echo "traysense.c says v$v but the tag is $GITHUB_REF_NAME"
             exit 1
           fi
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
       - name: Install MinGW-w64
         run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
       - name: Build
         run: ./build.sh
       - name: Checksum
-        run: sha256sum TraySense.exe | tee TraySense.exe.sha256
+        run: sha256sum TraySense++.exe | tee TraySense++.exe.sha256
       - if: github.event_name != 'pull_request'
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: TraySense.exe
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: TraySense
           path: |
-            TraySense.exe
-            TraySense.exe.sha256
+            TraySense++.exe
+            TraySense++.exe.sha256
 
   linux:
     runs-on: ubuntu-22.04
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -63,10 +59,6 @@ jobs:
           cp -r linux/src/kde linux/src/gnome linux/src/xfce "$d/src/"
           tar --owner=0 --group=0 -czf "$d.tar.gz" "$d"
           sha256sum "$d.tar.gz" | tee "$d.tar.gz.sha256"
-      - if: github.event_name != 'pull_request'
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: TraySense-linux-x86_64.tar.gz
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: TraySense-linux
@@ -74,9 +66,32 @@ jobs:
             TraySense-linux-x86_64.tar.gz
             TraySense-linux-x86_64.tar.gz.sha256
 
+  # Attestation needs id-token/attestations: write, which fork pull requests cannot get.
+  # It lives in its own job that never runs on pull_request.
+  attest:
+    if: github.event_name != 'pull_request'
+    needs: [build, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: TraySense
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: TraySense-linux
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            TraySense++.exe
+            TraySense-linux-x86_64.tar.gz
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, linux]
+    needs: [build, linux, attest]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -90,7 +105,7 @@ jobs:
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: |
-            TraySense.exe
-            TraySense.exe.sha256
+            TraySense++.exe
+            TraySense++.exe.sha256
             TraySense-linux-x86_64.tar.gz
             TraySense-linux-x86_64.tar.gz.sha256
